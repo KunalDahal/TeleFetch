@@ -1,0 +1,10 @@
+.env
+data/
+temp/
+*.session
+*.session-journal
+__pycache__/
+.pytest_cache/
+.coverage
+.agents/
+.venv/
