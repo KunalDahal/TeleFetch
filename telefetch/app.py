@@ -8,6 +8,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from pyrogram import Client
+from pyrogram.enums import ChatMemberStatus, ChatType
 from pyrogram.errors import FloodWait, RPCError
 from pyrogram.types import InputMediaAudio, InputMediaDocument, InputMediaPhoto, InputMediaVideo, Message
 
@@ -36,6 +37,7 @@ class TelefetchApp:
         self.me_id = 0
         self.max_part_size = 1_950_000_000
         self.started_at = time.monotonic()
+        self.dump_chat_id: int | None = None
 
     async def run(self) -> None:
         logging.basicConfig(level=self.settings.log_level, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
@@ -43,6 +45,7 @@ class TelefetchApp:
         self.settings.temp_dir.mkdir(parents=True, exist_ok=True)
         await self._cleanup_abandoned()
         await self.database.initialize()
+        self.dump_chat_id = await self.database.get_dump_chat_id()
         self._register_handlers()
         log.info("Connecting to Telegram")
         try:
@@ -102,6 +105,8 @@ class TelefetchApp:
             await self._stats(message)
         elif command == "/cancel" and message.chat.id == self.me_id:
             await self._cancel(message)
+        elif command == "/dump" and message.chat.id == self.me_id:
+            await self._dump(message)
 
     async def _poll_saved_messages(self) -> None:
         """Fallback for clients that omit other-session outgoing updates."""
@@ -114,7 +119,7 @@ class TelefetchApp:
                     key = (message.chat.id, message.id)
                     if (
                         key not in self.handled_command_ids
-                        and command in {"/get", "/get_link", "/help", "/start", "/stats", "/cancel"}
+                        and command in {"/get", "/get_link", "/help", "/start", "/stats", "/cancel", "/dump"}
                     ):
                         self.handled_command_ids.add(key)
                         await self._handle_command(message)
@@ -147,6 +152,11 @@ class TelefetchApp:
             "**Cancel a download**\n"
             "Copy the job ID shown by `/stats`, then send:\n"
             "`/cancel job_id`\n\n"
+            "**Upload destination**\n"
+            "Set a channel where completed files should be uploaded:\n"
+            "`/dump -1001234567890`\n"
+            "You must be the channel owner or an admin who can post.\n"
+            "Use `/dump off` to upload to Saved Messages again.\n\n"
             "**Important**\n"
             "This Telegram account must be able to open the source message. "
             "Deleted, protected, or inaccessible messages cannot be downloaded."
@@ -154,6 +164,52 @@ class TelefetchApp:
         sent = await self.client.send_message("me", text, disable_web_page_preview=True)
         with suppress(RPCError):
             await self.client.delete_messages(request.chat.id, [request.id])
+
+    async def _dump(self, request: Message) -> None:
+        parts = (request.text or "").strip().split(maxsplit=1)
+        if len(parts) != 2:
+            current = str(self.dump_chat_id) if self.dump_chat_id is not None else "Saved Messages"
+            await self._temporary_notice(
+                f"Current upload destination: `{current}`\n\nUsage: `/dump <channel_id>` or `/dump off`",
+                [request.id],
+                delay=10,
+            )
+            return
+        value = parts[1].strip().lower()
+        if value in {"off", "default", "me"}:
+            self.dump_chat_id = None
+            await self.database.set_dump_chat_id(None)
+            await self._temporary_notice("Upload destination reset to Saved Messages.", [request.id], delay=5)
+            return
+        try:
+            chat_id = int(value)
+            chat = await self.client.get_chat(chat_id)
+            if chat.type != ChatType.CHANNEL:
+                raise ValueError("The ID must belong to a Telegram channel")
+            member = await self.client.get_chat_member(chat_id, "me")
+            if member.status == ChatMemberStatus.OWNER:
+                can_post = True
+            elif member.status == ChatMemberStatus.ADMINISTRATOR:
+                privileges = getattr(member, "privileges", None)
+                can_post = bool(privileges and privileges.can_post_messages)
+            else:
+                can_post = False
+            if not can_post:
+                raise ValueError("You must be the channel owner or an admin with permission to post")
+        except ValueError as exc:
+            await self._temporary_notice(str(exc), [request.id], delay=10)
+            return
+        except RPCError:
+            await self._temporary_notice(
+                "Could not access that channel. Check the ID and your channel permissions.",
+                [request.id],
+                delay=10,
+            )
+            return
+        self.dump_chat_id = chat_id
+        await self.database.set_dump_chat_id(chat_id)
+        title = getattr(chat, "title", None) or str(chat_id)
+        await self._temporary_notice(f"Upload destination set to **{title}** (`{chat_id}`).", [request.id], delay=5)
         log.info("Sent help message %s", sent.id)
 
     async def _start(self, request: Message) -> None:
@@ -268,7 +324,7 @@ class TelefetchApp:
         output_ids: list[int] = []
         if all(not item.media for item in messages):
             text = self._with_source(source.text or source.caption or "", job.source_url)
-            sent = await self.client.send_message("me", text, parse_mode=None)
+            sent = await self.client.send_message(self.output_chat_id, text, parse_mode=None)
             output_ids.append(sent.id)
         else:
             job_dir = self.settings.temp_dir / f"job_{job.id}"
@@ -317,14 +373,14 @@ class TelefetchApp:
         for index, file in enumerate(files):
             if len(files) > 1:
                 part_caption = f"Part {index + 1}/{len(files) - (1 if manifest else 0)}\n{caption}" if file != manifest else f"Reassembly manifest\nSource: {job.source_url}"
-                sent = await self.client.send_document("me", file, caption=part_caption[:1024], progress=job.progress)
+                sent = await self.client.send_document(self.output_chat_id, file, caption=part_caption[:1024], progress=job.progress)
             else:
                 sent = await self._send_typed(source, file, caption, job)
             sent_ids.append(sent.id)
         return sent_ids
 
     async def _send_typed(self, source: Message, path: Path, caption: str, job: Job) -> Message:
-        kwargs = {"chat_id": "me", "caption": caption[:1024], "parse_mode": None, "progress": job.progress}
+        kwargs = {"chat_id": self.output_chat_id, "caption": caption[:1024], "parse_mode": None, "progress": job.progress}
         if source.photo:
             return await self.client.send_photo(photo=path, **kwargs)
         if source.video:
@@ -357,7 +413,7 @@ class TelefetchApp:
                 media.append(InputMediaAudio(path, caption=caption))
             else:
                 media.append(InputMediaDocument(path, caption=caption))
-        sent = await self.client.send_media_group("me", media)
+        sent = await self.client.send_media_group(self.output_chat_id, media)
         return [item.id for item in sent]
 
     async def _stats(self, request: Message) -> None:
@@ -431,6 +487,10 @@ class TelefetchApp:
         task = asyncio.create_task(coro)
         self.tasks.add(task)
         task.add_done_callback(self.tasks.discard)
+
+    @property
+    def output_chat_id(self) -> int | str:
+        return self.dump_chat_id if self.dump_chat_id is not None else "me"
 
     @staticmethod
     def _raise_if_cancelled(job: Job) -> None:
