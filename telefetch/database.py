@@ -67,15 +67,28 @@ class Database:
             if data["jobs"].pop(job_id, None) is not None:
                 await asyncio.to_thread(self._write, data)
 
+    async def get_dump_chat_id(self) -> int | None:
+        async with self._lock:
+            data = await asyncio.to_thread(self._read)
+            value = data.get("settings", {}).get("dump_chat_id")
+            return int(value) if value is not None else None
+
+    async def set_dump_chat_id(self, chat_id: int | None) -> None:
+        async with self._lock:
+            data = await asyncio.to_thread(self._read)
+            data.setdefault("settings", {})["dump_chat_id"] = chat_id
+            await asyncio.to_thread(self._write, data)
+
     def _read(self) -> dict:
         if not self.path.exists():
-            return {"version": 1, "jobs": {}}
+            return {"version": 1, "jobs": {}, "settings": {}}
         try:
             value = json.loads(self.path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError) as exc:
             raise RuntimeError(f"Cannot read JSON state file {self.path}") from exc
         if not isinstance(value, dict) or not isinstance(value.get("jobs"), dict):
             raise RuntimeError(f"Invalid JSON state structure in {self.path}")
+        value.setdefault("settings", {})
         return value
 
     def _write(self, data: dict) -> None:
