@@ -26,6 +26,8 @@ allow your account to download.
 - `/stats` — show page 1 of active downloads.
 - `/stats 2` — show another status page. Each page has up to 10 jobs.
 - `/cancel <job_id>` — cancel an active or queued download.
+- `/dump <channel_id>` — upload completed files to a channel after permission checks.
+- `/dump off` — use Saved Messages as the upload destination again.
 - `/start` — show how long Telefetch has been running.
 - `/help` — show command help in Saved Messages.
 
